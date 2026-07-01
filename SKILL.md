@@ -1,0 +1,188 @@
+---
+name: vps-proxy-cdn-anti-block
+description: VPS 代理基础设施搭建、ISP 封锁诊断与 CDN 抗封锁方案。涵盖 Xray/3x-ui/v2rayN/Clash 配置排查、REALITY MITM 检测、国内中转、Cloudflare CDN 代理。当用户提到 VPS 代理、翻墙、V2Ray、Xray、3x-ui、v2rayN、Clash、ISP 封锁、IP 被封、CDN 代理、REALITY、中转、VLESS 时触发。
+version: 1.0.0
+---
+
+# VPS 代理搭建与 CDN 抗封锁
+
+## 核心架构
+
+```
+客户端 (v2rayN/Clash) → [CDN/中转] → VPS (Xray/3x-ui) → 目标网站
+```
+
+**服务端**: 3x-ui 面板 + Xray 核心，部署在海外 VPS
+**客户端**: v2rayN (Windows) / v2rayNG (Android) / Clash Verge Rev (跨平台)
+
+## 封锁诊断流程
+
+当节点连不上时，按以下顺序排查：
+
+### Step 1: 确认服务端状态
+
+```bash
+ss -tlnp | grep -E "xray|x-ui"
+systemctl status x-ui
+journalctl -u x-ui --no-pager -n 20
+```
+
+### Step 2: 判断封锁级别
+
+| 现象 | 判断 | 原因 |
+|------|------|------|
+| 所有 ISP 都连不上 | GFW 国家级封锁 | IP 被 GFW 标记 |
+| 移动不行，教育网/联通可以 | ISP 级 DPI 封锁 | IP 信誉差（廉价 VPS 常见） |
+| TCP 连得上但握手失败 | DPI 静默丢包 | 应用层被识别并丢弃 |
+| REALITY 报 "received real certificate" | ISP 主动 MITM | DPI 劫持 TLS 连接 |
+
+### Step 3: REALITY MITM 检测
+
+关键错误：
+```
+REALITY: received real certificate (potential MITM or redirection)
+```
+
+ISP 拦截连接并真的去连目标网站，返回真实证书。REALITY 检测到非预期证书，判定 MITM。**此 IP 已深度标记，换端口/协议无效，必须换 IP 或用 CDN。**
+
+### Step 4: 传输协议
+
+```
+REALITY 支持: RAW (TCP), XHTTP, gRPC
+REALITY 不支持: WebSocket → 报错 "only supports RAW, XHTTP and gRPC"
+```
+
+## 解决方案决策树
+
+```
+IP 被封？
+├── 换 VPS IP → 选 CN2 GIA/IPLC 线路
+├── CDN 代理（推荐）→ VLESS+WS+TLS 通过 Cloudflare
+└── 国内中转（临时）
+    ├── Linux: iptables DNAT
+    ├── Windows: Xray dokodemo-door 或 socat(WSL)
+    └── ⚠️ 不用 netsh portproxy（不支持长连接）
+```
+
+## CDN 方案（推荐，一劳永逸）
+
+### 原理
+
+```
+客户端 → Cloudflare IP:443 → 你的 VPS:443
+```
+
+ISP 只看到连 Cloudflare，无法封锁。
+
+### 前置条件
+
+1. 域名已托管 Cloudflare
+2. DNS 开启小黄云（Proxy status = Proxied）
+3. SSL/TLS 模式 "Full" 或 "Full (Strict)"
+4. VPS 有 Let's Encrypt 证书
+
+### 服务端 3x-ui 配置
+
+新建 VLESS 入站: 端口 443, 传输 WebSocket, 安全 TLS, SNI=域名, WS Path=随机路径
+
+### 分享链接格式
+
+```
+vless://UUID@域名:443?encryption=none&security=tls&sni=域名&fp=chrome&type=ws&path=%2F路径&host=域名#节点名
+```
+
+## 3x-ui 常见坑
+
+### clients=null Bug
+
+**现象**: `inbounds.settings` 有 clients 但 Xray 配置里 `clients: null`
+
+**原因**: 3x-ui 用独立 `clients` 表 + `client_inbounds` 关联表。只在 settings 里写 clients 不够，必须在关联表注册。
+
+**修复**:
+```python
+import sqlite3, time
+conn = sqlite3.connect('/etc/x-ui/x-ui.db')
+cur = conn.cursor()
+now = int(time.time() * 1000)
+# systemctl stop x-ui 先
+cur.execute("INSERT INTO clients (email,uuid,enable,created_at,updated_at) VALUES (?,?,1,?,?)",
+            (email, uuid, now, now))
+client_id = cur.lastrowid
+cur.execute("INSERT INTO client_inbounds (client_id,inbound_id,flow_override,created_at) VALUES (?,?,'',?)",
+            (client_id, inbound_id, now))
+conn.commit()
+# systemctl start x-ui
+```
+
+### 服务端无 sqlite3 CLI
+
+用 Python3 的 `sqlite3` 模块。操作前先 `systemctl stop x-ui` 释放 WAL 锁。
+
+### x-ui 覆盖 config.json
+
+x-ui 重启从 DB 重新生成 config.json。改 DB 或停 x-ui 后用 `xray run -config` 跑独立配置。
+
+### 面板 API
+
+```bash
+/usr/local/x-ui/x-ui setting -show
+# port: 28499, webBasePath: /xxx/  → HTTPS
+```
+
+## 客户端要点
+
+### v2rayN 7.x 数据库
+
+| 字段 | 含义 |
+|------|------|
+| `Password` | VLESS UUID（不是 `Id`） |
+| `TransportExtra` | JSON 对象 `{"RawHeaderType":"none","Host":"","Path":""}` |
+| `StreamSecurity` | `"reality"` |
+| `ShortId` | 单独字段 |
+
+路径可能变化，用 Glob 搜索 `guiNDB.db`。
+
+### TUN 模式
+
+劫持所有流量含 SSH。SSH 到 VPS 前先切到能用节点或关 TUN。
+
+## 中转方案
+
+### Linux iptables（推荐）
+
+```bash
+echo 1 > /proc/sys/net/ipv4/ip_forward
+iptables -t nat -A PREROUTING -p tcp --dport PORT -j DNAT --to VPS_IP:PORT
+iptables -t nat -A POSTROUTING -j MASQUERADE
+```
+
+### Windows Xray dokodemo-door
+
+```json
+{"inbounds":[{"port":PORT,"protocol":"dokodemo-door","settings":{"address":"VPS_IP","port":PORT,"network":"tcp"}}],
+ "outbounds":[{"protocol":"freedom"}]}
+```
+
+NSSM 注册服务: `nssm install xray-relay xray.exe run -config relay.json`
+
+### socat (WSL/Linux)
+
+```bash
+sudo socat TCP-LISTEN:PORT,fork,reuseaddr TCP:VPS_IP:PORT
+```
+
+## 商业机场 vs 自建
+
+| 维度 | 商业机场 | 自建 VPS |
+|------|---------|---------|
+| 线路 | CN2/IPLC | 普通国际出口 |
+| 端口 | 443 | 常非标准 |
+| IP | 干净，被封即换 | 廉价段常标记 |
+| 流量 | 多用户混杂 | 单人易识别 |
+
+**抗封锁关键**: 443 端口 + CDN 隐藏 IP + 好信誉 VPS。
+
+## 参考
+
+完整案例与数据库结构: [reference.md](reference.md)
