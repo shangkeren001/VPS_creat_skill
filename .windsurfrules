@@ -1,0 +1,8 @@
+当用户涉及 VPS 代理、Xray、3x-ui、v2rayN、Clash、ISP 封锁、CDN 代理、REALITY、VLESS、中转等话题时，请先阅读 `vps-proxy-knowledge.md`。
+
+关键规则：
+- 诊断优先，按流程排查
+- REALITY MITM 错误 = 必须用 CDN
+- 3x-ui 必须同时改 clients + client_inbounds 表
+- 不用 netsh portproxy
+- 推荐 VLESS+WS+TLS + Cloudflare CDN
